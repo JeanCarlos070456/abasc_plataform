@@ -6,6 +6,7 @@ import httpx
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from supabase import create_client
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -93,6 +94,37 @@ class SupabaseAuthService:
             user_metadata=user_data.get('user_metadata') or {},
             app_metadata=user_data.get('app_metadata') or {},
         )
+
+
+    @classmethod
+    def request_password_reset(cls, email: str, redirect_url: str):
+        """
+        Solicita ao Supabase Auth o envio do e-mail de recuperação de senha.
+
+        A resposta do serviço não é usada para revelar se o e-mail existe.
+        Essa proteção contra enumeração também é mantida pela view Django.
+        """
+        if not cls.configured():
+            raise SupabaseAuthError("Supabase Auth não está configurado.")
+
+        try:
+            client = create_client(
+                settings.SUPABASE_URL,
+                settings.SUPABASE_ANON_KEY,
+            )
+            client.auth.reset_password_for_email(
+                email.strip().lower(),
+                {"redirect_to": redirect_url},
+            )
+        except Exception as exc:
+            logger.exception(
+                "Falha ao solicitar recuperação de senha para %s.",
+                email,
+            )
+            raise SupabaseAuthError(
+                "Não foi possível enviar o link de redefinição de senha. "
+                "Aguarde alguns instantes e tente novamente."
+            ) from exc
 
     @classmethod
     def sign_out(cls, access_token: str):

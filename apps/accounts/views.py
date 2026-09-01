@@ -7,6 +7,7 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_http_methods, require_POST
 
@@ -21,6 +22,7 @@ from apps.associates.services import (
 from .forms import (
     AvatarForm,
     FirstAccessForm,
+    ForgotPasswordForm,
     LoginForm,
     OnboardingAvatarForm,
     OnboardingForm,
@@ -59,6 +61,87 @@ def create_password(request):
                 ),
                 'minimumLength': int(
                     getattr(settings, 'ABASC_PASSWORD_MIN_LENGTH', 8)
+                ),
+            },
+        },
+    )
+
+
+@require_http_methods(["GET", "POST"])
+def forgot_password(request):
+    """
+    Solicita um link de redefinição de senha para contas já vinculadas
+    ao Supabase Auth.
+
+    A resposta ao usuário é sempre genérica para evitar enumeração de contas.
+    Associados migrados que ainda não fizeram o primeiro acesso continuam
+    usando o fluxo accounts:first_access.
+    """
+    if request.user.is_authenticated:
+        return redirect("accounts:post_login")
+
+    form = ForgotPasswordForm(request.POST or None)
+
+    if request.method == "POST" and form.is_valid():
+        email = form.cleaned_data["email"]
+
+        user = User.objects.filter(
+            email__iexact=email,
+            is_active=True,
+        ).first()
+
+        if user is not None and user.supabase_user_id:
+            redirect_url = request.build_absolute_uri(
+                reverse("accounts:reset_password")
+            )
+            try:
+                SupabaseAuthService.request_password_reset(
+                    email,
+                    redirect_url,
+                )
+            except SupabaseAuthError:
+                logger.exception(
+                    "Falha ao solicitar redefinição para o usuário %s.",
+                    user.pk,
+                )
+            except Exception:
+                logger.exception(
+                    "Erro inesperado na recuperação do usuário %s.",
+                    user.pk,
+                )
+
+        messages.success(
+            request,
+            "Se o e-mail informado estiver vinculado a uma conta habilitada, "
+            "você receberá um link seguro para redefinir sua senha.",
+        )
+        return redirect("accounts:forgot_password")
+
+    return render(
+        request,
+        "accounts/forgot_password.html",
+        {"form": form},
+    )
+
+
+@require_http_methods(["GET"])
+def reset_password(request):
+    """
+    Recebe a sessão temporária de recuperação do Supabase no navegador e
+    permite ao usuário definir a nova senha diretamente no Auth.
+    """
+    return render(
+        request,
+        "accounts/reset_password.html",
+        {
+            "supabase_config": {
+                "url": settings.SUPABASE_URL,
+                "publishableKey": settings.SUPABASE_ANON_KEY,
+                "loginUrl": request.build_absolute_uri(
+                    reverse("accounts:login")
+                ),
+                "minimumLength": int(
+                    getattr(settings, "ABASC_PASSWORD_MIN_LENGTH", 8)
                 ),
             },
         },

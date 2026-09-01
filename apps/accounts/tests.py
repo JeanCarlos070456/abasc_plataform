@@ -451,3 +451,73 @@ class PasswordSetupPageTests(TestCase):
         )
         self.assertNotIn("service", config)
         self.assertNotIn("secret", config)
+
+@override_settings(
+    SUPABASE_URL="https://project.example.supabase.co",
+    SUPABASE_ANON_KEY="sb_publishable_test",
+)
+class PasswordRecoveryTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="recovery@example.com",
+            email="recovery@example.com",
+            password="OldPassword123",
+            supabase_user_id=uuid4(),
+            association_status=User.AssociationStatus.ACTIVE,
+            is_active=True,
+        )
+
+    def test_forgot_password_page_is_public(self):
+        response = self.client.get(reverse("accounts:forgot_password"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Esqueci minha senha")
+
+    @patch("apps.accounts.views.SupabaseAuthService.request_password_reset")
+    def test_registered_auth_user_receives_recovery_request(self, reset_mock):
+        response = self.client.post(
+            reverse("accounts:forgot_password"),
+            {"email": self.user.email},
+            follow=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        reset_mock.assert_called_once()
+        email, redirect_url = reset_mock.call_args.args
+        self.assertEqual(email, self.user.email)
+        self.assertIn(reverse("accounts:reset_password"), redirect_url)
+
+    @patch("apps.accounts.views.SupabaseAuthService.request_password_reset")
+    def test_unknown_email_does_not_reveal_account(self, reset_mock):
+        response = self.client.post(
+            reverse("accounts:forgot_password"),
+            {"email": "nao-existe@example.com"},
+            follow=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        reset_mock.assert_not_called()
+        self.assertContains(
+            response,
+            "Se o e-mail informado estiver vinculado a uma conta habilitada",
+        )
+
+    @patch("apps.accounts.views.SupabaseAuthService.request_password_reset")
+    def test_user_without_supabase_auth_uses_first_access_instead(self, reset_mock):
+        self.user.supabase_user_id = None
+        self.user.save(update_fields=["supabase_user_id", "profile_updated_at"])
+        response = self.client.post(
+            reverse("accounts:forgot_password"),
+            {"email": self.user.email},
+            follow=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        reset_mock.assert_not_called()
+
+    def test_reset_password_page_uses_only_public_supabase_config(self):
+        response = self.client.get(reverse("accounts:reset_password"))
+        self.assertEqual(response.status_code, 200)
+        config = response.context["supabase_config"]
+        self.assertEqual(config["publishableKey"], "sb_publishable_test")
+        self.assertNotIn("service", config)
+        self.assertNotIn("secret", config)
+        self.assertContains(response, "Nova senha")
+        self.assertContains(response, "Repetir nova senha")
+

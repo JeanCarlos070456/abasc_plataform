@@ -45,6 +45,15 @@
                     </label>
                     {{ form.password }}
                     {{ form.password.errors }}
+
+                    <div style="text-align: right; margin-top: .45rem;">
+                        <a
+                            href="{% url 'accounts:forgot_password' %}"
+                            style="font-size: .9rem; font-weight: 600; text-decoration: none;"
+                        >
+                            Esqueci minha senha
+                        </a>
+                    </div>
                 </div>
 
                 <button class="btn btn-primary btn-block" type="submit">

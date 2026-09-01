@@ -72,6 +72,20 @@ class LoginForm(forms.Form):
     )
 
 
+class ForgotPasswordForm(forms.Form):
+    email = forms.EmailField(
+        label="E-mail cadastrado",
+        widget=forms.EmailInput(attrs={
+            "class": "form-control",
+            "autocomplete": "email",
+            "placeholder": "seuemail@exemplo.com",
+        }),
+    )
+
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()
+
+
 class FirstAccessForm(forms.Form):
     """
     Localiza um associado migrado da base histórica.

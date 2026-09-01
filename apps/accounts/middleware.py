@@ -34,6 +34,8 @@ class LegacyOnboardingMiddleware:
             reverse("accounts:onboarding"),
             reverse("accounts:logout"),
             reverse("accounts:create_password"),
+            reverse("accounts:forgot_password"),
+            reverse("accounts:reset_password"),
         }
 
         if path in allowed_paths:
