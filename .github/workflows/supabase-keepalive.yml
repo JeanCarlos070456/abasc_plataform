@@ -1,0 +1,55 @@
+name: ABASC - Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: '17 5,13,21 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: abasc-supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+
+    steps:
+      - name: Verificar banco PostgreSQL
+        shell: bash
+        env:
+          SUPABASE_MONITOR_DATABASE_URL: ${{ secrets.SUPABASE_MONITOR_DATABASE_URL }}
+          PGSSLMODE: require
+          PGCONNECT_TIMEOUT: '15'
+          PGAPPNAME: abasc-github-monitor
+
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$SUPABASE_MONITOR_DATABASE_URL" ]]; then
+            echo "::error::Secret nao configurado."
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            echo "Tentativa $attempt de 3..."
+
+            if result=$(psql -X -w -qAt \
+              --dbname="$SUPABASE_MONITOR_DATABASE_URL" \
+              --set=ON_ERROR_STOP=1 \
+              --command="BEGIN READ ONLY; SET LOCAL statement_timeout = '10s'; SELECT 1 FROM public.django_migrations LIMIT 1; COMMIT;") \
+              && [[ "$result" == "1" ]]; then
+
+              echo "Supabase: consulta concluida com sucesso."
+              exit 0
+            fi
+
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep 10
+            fi
+          done
+
+          echo "::error::Falha de conexao apos 3 tentativas."
+          exit 1
