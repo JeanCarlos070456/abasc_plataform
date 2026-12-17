@@ -1,0 +1,44 @@
+              exit 1
+            fi
+          done
+
+          # Lê todo o arquivo e descarta o SQL gerado. Não conecta nem restaura o banco.
+          "$pg/pg_restore" --exit-on-error --file=/dev/null "$dump"
+          echo "Estrutura e leitura do arquivo de backup validadas."
+
+          echo "Criptografando com age..."
+          age --encrypt --recipient "$recipient" --output "$encrypted" "$dump"
+          test -s "$encrypted"
+          rm -f -- "$dump" "$work/toc.txt" "$PGPASSFILE" "$PGSERVICEFILE"
+
+          # O checksum é calculado sobre o arquivo criptografado, não sobre o dump.
+          local_hash="$(sha256sum "$encrypted" | awk '{print $1}')"
+          printf '%s  %s\n' "$local_hash" "$base.age" > "$encrypted.sha256"
+
+          echo "Enviando arquivo criptografado para o Google Drive..."
+          rclone copyto "$encrypted" "$remote" --immutable --retries 3 --low-level-retries 5
+
+          # Baixa um fluxo do arquivo remoto e compara o SHA-256 de ponta a ponta.
+          remote_hash="$(rclone cat "$remote" | sha256sum | awk '{print $1}')"
+          if [[ "$remote_hash" != "$local_hash" ]]; then
+            echo "::error::SHA-256 do backup remoto não corresponde ao arquivo original."
+            exit 1
+          fi
+
+          rclone copyto "$encrypted.sha256" "$remote.sha256" --immutable --retries 3 --low-level-retries 5
+          rclone cat "$remote.sha256" | cmp -s "$encrypted.sha256" -
+
+          bytes="$(stat -c '%s' "$encrypted")"
+          echo "Backup enviado e integridade remota confirmada."
+          {
+            echo "## Backup PostgreSQL ABASC: envio validado"
+            echo
+            echo "- Data (UTC): $(date -u +'%Y-%m-%d %H:%M:%S')"
+            printf '%s\n' "- Arquivo: $base.age"
+            echo "- Tamanho criptografado: $bytes bytes"
+            printf '%s\n' "- SHA-256: $local_hash"
+            echo "- Destino: ABASC_Backups/PostgreSQL"
+            echo "- Schemas: public, auth, storage"
+            echo "- Retenção: exclusão automática ainda desativada"
+            echo "- Recuperação: teste de restauração ainda necessário"
+          } >> "$GITHUB_STEP_SUMMARY"
