@@ -1,3 +1,178 @@
+name: ABASC - Backup PostgreSQL
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 06:00 UTC = 03:00 em Brasília.
+    - cron: '0 6 * * *'
+
+# Não precisamos de acesso ao código nem de permissões do GITHUB_TOKEN.
+permissions: {}
+
+concurrency:
+  group: abasc-postgresql-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Backup criptografado no Google Drive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Instalar ferramentas
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -q
+          # O Ubuntu 24.04 traz PostgreSQL 16 por padrão.
+          # Instala o cliente 17, usando o repositório oficial se necessário.
+          candidate="$(apt-cache policy postgresql-client-17 | awk '/Candidate:/ {print $2}')"
+          if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
+            sudo install -d -m 0755 /etc/apt/keyrings
+            curl -fsSL --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+              | sudo tee /etc/apt/keyrings/abasc-postgresql.asc >/dev/null
+            sudo chmod 0644 /etc/apt/keyrings/abasc-postgresql.asc
+            printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/abasc-postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+              | sudo tee /etc/apt/sources.list.d/abasc-pgdg.list >/dev/null
+            sudo apt-get update -q
+          fi
+          sudo apt-get install -y --no-install-recommends postgresql-client-17 age rclone
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          /usr/lib/postgresql/17/bin/pg_restore --version
+          age --version
+          rclone version
+
+      - name: Gerar, validar, criptografar e enviar backup
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_BACKUP_DATABASE_URL }}
+          DB_SSL_CERT: ${{ secrets.SUPABASE_DB_SSL_CERT }}
+          DRIVE_CONFIG: ${{ secrets.RCLONE_CONFIG_ABASC }}
+          AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+
+          for secret in DATABASE_URL DB_SSL_CERT DRIVE_CONFIG AGE_RECIPIENT; do
+            if [[ -z "${!secret}" ]]; then
+              echo "::error::Secret obrigatório ausente ($secret)."
+              exit 1
+            fi
+          done
+
+          work="$(mktemp -d "$RUNNER_TEMP/abasc-backup.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+
+          export PGSERVICEFILE="$work/pg_service.conf"
+          export PGPASSFILE="$work/pgpass"
+          export PGSSLROOTCERT="$work/supabase.crt"
+          export PGCONNECT_TIMEOUT=20
+          export PGAPPNAME=abasc-backup
+          export RCLONE_CONFIG="$work/rclone.conf"
+
+          printf '%s\n' "$DB_SSL_CERT" | tr -d '\r' > "$PGSSLROOTCERT"
+          printf '%s\n' "$DRIVE_CONFIG" | tr -d '\r' > "$RCLONE_CONFIG"
+
+          openssl x509 -in "$PGSSLROOTCERT" -noout
+          if ! grep -qx '\[abascdrive\]' "$RCLONE_CONFIG"; then
+            echo "::error::Remote abascdrive ausente na configuração."
+            exit 1
+          fi
+
+          # Separa a senha da URI: não passa credenciais nos argumentos dos comandos.
+          # Força SSL verify-full e restringe a conexão ao usuário e pooler esperados.
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import urlsplit, unquote, parse_qs
+
+          try:
+              uri = urlsplit(os.environ["DATABASE_URL"].strip())
+              host = uri.hostname or ""
+              user = unquote(uri.username or "")
+              password = unquote(uri.password or "")
+              database = unquote(uri.path.lstrip("/"))
+              port = uri.port or 5432
+              options = parse_qs(uri.query, keep_blank_values=True)
+
+              valid = (
+                  uri.scheme in ("postgresql", "postgres")
+                  and re.fullmatch(r"[a-z0-9-]+\.pooler\.supabase\.com", host)
+                  and re.fullmatch(r"abasc_backup\.[a-z0-9]+", user)
+                  and password
+                  and database == "postgres"
+                  and port == 5432
+                  and options.get("sslmode") == ["verify-full"]
+                  and not uri.fragment
+                  and not any(c in password for c in "\r\n\x00")
+              )
+              if not valid:
+                  raise ValueError("unexpected connection format")
+
+              def pgpass_escape(value):
+                  return str(value).replace("\\", "\\\\").replace(":", "\\:")
+
+              Path(os.environ["PGSERVICEFILE"]).write_text(
+                  "[abasc_backup]\n"
+                  f"host={host}\nport={port}\ndbname={database}\n"
+                  f"user={user}\nsslmode=verify-full\n",
+                  encoding="utf-8",
+              )
+              Path(os.environ["PGPASSFILE"]).write_text(
+                  ":".join(pgpass_escape(v) for v in
+                           (host, port, database, user, password)) + "\n",
+                  encoding="utf-8",
+              )
+              os.chmod(os.environ["PGPASSFILE"], 0o600)
+          except (ValueError, OSError):
+              raise SystemExit("URI de backup inválida ou falha na configuração.") from None
+          PY
+
+          unset DATABASE_URL DB_SSL_CERT DRIVE_CONFIG
+          recipient="$(printf '%s' "$AGE_RECIPIENT" | tr -d '[:space:]')"
+          unset AGE_RECIPIENT
+          if [[ ! "$recipient" =~ ^age1[0-9a-z]{58}$ ]]; then
+            echo "::error::Recipient age inválido; informe apenas a chave pública X25519."
+            exit 1
+          fi
+
+          pg=/usr/lib/postgresql/17/bin
+          conn="service=abasc_backup"
+          psql_check() {
+            "$pg/psql" -X -w -v ON_ERROR_STOP=1 -Atq --dbname="$conn" -c "$1"
+          }
+
+          echo "Validando conexão e permissões..."
+          [[ "$(psql_check 'SELECT current_user;')" == "abasc_backup" ]]
+          [[ "$(psql_check 'SHOW transaction_read_only;')" == "on" ]]
+          [[ "$(psql_check 'SELECT rolbypassrls AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb FROM pg_roles WHERE rolname = current_user;')" == "t" ]]
+          echo "Conexão validada: usuário de backup, SSL obrigatório e sessão somente leitura."
+
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          base="abasc_pg_${stamp}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}.dump"
+          dump="$work/$base"
+          encrypted="$dump.age"
+          remote="abascdrive:ABASC_Backups/PostgreSQL/$base.age"
+
+          echo "Gerando dump dos schemas public, auth e storage..."
+          "$pg/pg_dump" \
+            --dbname="$conn" \
+            --no-password \
+            --format=custom \
+            --schema=public \
+            --schema=auth \
+            --schema=storage \
+            --large-objects \
+            --lock-wait-timeout=15s \
+            --file="$dump"
+
+          test -s "$dump"
+          "$pg/pg_restore" --list "$dump" > "$work/toc.txt"
+          for schema in public auth storage; do
+            if ! grep -Eq " TABLE DATA $schema " "$work/toc.txt"; then
+              echo "::error::Dados do schema $schema não encontrados no dump."
               exit 1
             fi
           done
